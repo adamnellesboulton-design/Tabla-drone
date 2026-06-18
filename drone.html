@@ -1,0 +1,170 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>NES 8-bit Drone</title>
+<style>
+ body{font-family:system-ui,sans-serif;max-width:680px;margin:24px auto;padding:0 16px;color:#eee;background:#1a1a1a;}
+ h1{font-size:18px;} h2{font-size:14px;margin:16px 0 6px;color:#9cf;}
+ .row{display:flex;align-items:center;gap:10px;margin:6px 0;}
+ label{width:130px;font-size:13px;}
+ input[type=range]{flex:1;}
+ .val{min-width:200px;font-size:12px;color:#aaa;font-variant-numeric:tabular-nums;}
+ button{background:#333;color:#eee;border:1px solid #555;padding:8px 14px;border-radius:6px;cursor:pointer;}
+ .panel{border:1px solid #333;border-radius:8px;padding:8px 12px;margin:10px 0;}
+ small{color:#888;}
+ input[type=number]{background:#222;color:#eee;border:1px solid #555;border-radius:4px;}
+ select{background:#222;color:#eee;border:1px solid #555;border-radius:4px;}
+</style>
+</head>
+<body>
+<h1>NES 8-bit Drone — NTSC 2A03 accurate</h1>
+<p><button id="start">Start</button> <button id="stop">Stop</button> <span id="status"><small>stopped</small></span></p>
+
+<div class="row"><label>Master volume</label><input id="master" type="range" min="0" max="1" step="0.01" value="0.4"><span class="val" id="masterv"></span></div>
+
+<div class="panel">
+ <h2>Tuning helper</h2>
+ <div class="row"><label>Base Sa (Hz)</label><input id="sa" type="number" value="146.83" step="0.01" style="width:90px"> <button id="setdrone">Set Sa–Pa drone</button></div>
+ <small>Triangle = Sa one octave down, Pulse 1 = Sa, Pulse 2 = Pa (&times;1.5). Each snaps to the nearest pitch the chip can make.</small>
+</div>
+
+<div class="panel">
+ <h2>Triangle (warm bass drone)</h2>
+ <div class="row"><label><input id="t_on" type="checkbox" checked> on</label></div>
+ <div class="row"><label>Frequency (Hz)</label><input id="t_f" type="number" value="73.42" step="0.01" style="width:90px"><span class="val" id="t_info"></span></div>
+</div>
+
+<div class="panel">
+ <h2>Pulse 1</h2>
+ <div class="row"><label><input id="p1_on" type="checkbox" checked> on</label></div>
+ <div class="row"><label>Frequency (Hz)</label><input id="p1_f" type="number" value="146.83" step="0.01" style="width:90px"><span class="val" id="p1_info"></span></div>
+ <div class="row"><label>Duty</label><select id="p1_duty"><option value="0.125">12.5%</option><option value="0.25">25%</option><option value="0.5" selected>50%</option></select></div>
+ <div class="row"><label>Volume (0&ndash;15)</label><input id="p1_v" type="range" min="0" max="15" step="1" value="6"><span class="val" id="p1_vv"></span></div>
+</div>
+
+<div class="panel">
+ <h2>Pulse 2</h2>
+ <div class="row"><label><input id="p2_on" type="checkbox" checked> on</label></div>
+ <div class="row"><label>Frequency (Hz)</label><input id="p2_f" type="number" value="220.25" step="0.01" style="width:90px"><span class="val" id="p2_info"></span></div>
+ <div class="row"><label>Duty</label><select id="p2_duty"><option value="0.125">12.5%</option><option value="0.25" selected>25%</option><option value="0.5">50%</option></select></div>
+ <div class="row"><label>Volume (0&ndash;15)</label><input id="p2_v" type="range" min="0" max="15" step="1" value="5"><span class="val" id="p2_vv"></span></div>
+ <div class="row"><label>Detune (cents)</label><input id="p2_det" type="range" min="-25" max="25" step="1" value="6"><span class="val" id="p2_detv"></span></div>
+</div>
+
+<div class="panel">
+ <h2>Movement (optional)</h2>
+ <div class="row"><label>Vibrato depth</label><input id="vib_d" type="range" min="0" max="20" step="1" value="0"><span class="val" id="vib_dv"></span></div>
+ <div class="row"><label>Vibrato rate</label><input id="vib_r" type="range" min="0.1" max="8" step="0.1" value="4"><span class="val" id="vib_rv"></span></div>
+ <small>Approximation: real NES vibrato steps the pitch at the 60 Hz frame rate, between whole period values only.</small>
+</div>
+
+<script>
+const CPU = 1789773; // NTSC 2A03 CPU clock (Hz). PAL would be 1662607.
+let ctx=null, node=null, running=false, lpA=0;
+
+const S = {
+  master:0.4,
+  tri:{on:true, freq:73.42},
+  p1:{on:true, freq:146.83, duty:0.5, vol:6},
+  p2:{on:true, freq:220.25, duty:0.25, vol:5, detuneCents:6},
+  vibDepth:0, vibRate:4
+};
+
+// NES pitch quantization
+function pulsePeriod(f){ let p=Math.round(CPU/(16*f)-1); return Math.max(0,Math.min(2047,p)); }
+function pulseFreq(p){ return CPU/(16*(p+1)); }
+function triPeriod(f){ let p=Math.round(CPU/(32*f)-1); return Math.max(0,Math.min(2047,p)); }
+function triFreq(p){ return CPU/(32*(p+1)); }
+function cents(a,t){ return 1200*Math.log2(a/t); }
+function snapPulse(f){ const p=pulsePeriod(f); return {period:p, actual:pulseFreq(p), muted:p<8}; }
+function snapTri(f){ const p=triPeriod(f); return {period:p, actual:triFreq(p), muted:p<2}; }
+
+// snapped frequencies actually used by the synth
+let aTri=triFreq(triPeriod(73.42)), aP1=pulseFreq(pulsePeriod(146.83)), aP2=pulseFreq(pulsePeriod(220.25));
+let mTri=false, mP1=false, mP2=false;
+
+function recompute(){
+  const t=snapTri(S.tri.freq); aTri=t.actual; mTri=t.muted;
+  const a=snapPulse(S.p1.freq); aP1=a.actual; mP1=a.muted;
+  const f2=S.p2.freq*Math.pow(2,S.p2.detuneCents/1200);
+  const b=snapPulse(f2); aP2=b.actual; mP2=b.muted;
+  document.getElementById('t_info').textContent  = `period ${t.period} -> ${t.actual.toFixed(2)} Hz (${cents(t.actual,S.tri.freq).toFixed(1)} cents)${t.muted?' [muted]':''}`;
+  document.getElementById('p1_info').textContent = `period ${a.period} -> ${a.actual.toFixed(2)} Hz (${cents(a.actual,S.p1.freq).toFixed(1)} cents)${a.muted?' [muted]':''}`;
+  document.getElementById('p2_info').textContent = `period ${b.period} -> ${b.actual.toFixed(2)} Hz (${cents(b.actual,f2).toFixed(1)} cents)${b.muted?' [muted]':''}`;
+}
+
+// 32-step triangle: 15,14,...,0,0,1,...,15
+const TRI=[]; for(let i=0;i<32;i++){ TRI.push(i<16?15-i:i-16); }
+
+let phT=0,phP1=0,phP2=0,vibPh=0, hpPrevIn=0,hpPrevOut=0, lpY=0;
+
+function process(e){
+  const out=e.outputBuffer.getChannelData(0);
+  const sr=ctx.sampleRate;
+  for(let i=0;i<out.length;i++){
+    let vib=1;
+    if(S.vibDepth>0){ vib=Math.pow(2,(S.vibDepth/1200)*Math.sin(2*Math.PI*vibPh)); vibPh+=S.vibRate/sr; if(vibPh>=1)vibPh-=1; }
+    let triV=0;
+    if(S.tri.on && !mTri){ phT+=(aTri*vib)/sr; if(phT>=1)phT-=1; triV=TRI[Math.floor(phT*32)%32]; }
+    let p1v=0;
+    if(S.p1.on && !mP1){ phP1+=(aP1*vib)/sr; if(phP1>=1)phP1-=1; p1v=(phP1<S.p1.duty)?S.p1.vol:0; }
+    let p2v=0;
+    if(S.p2.on && !mP2){ phP2+=(aP2*vib)/sr; if(phP2>=1)phP2-=1; p2v=(phP2<S.p2.duty)?S.p2.vol:0; }
+    const psum=p1v+p2v;
+    const pulseOut = psum===0?0 : 95.88/((8128/psum)+100);
+    const tndOut   = triV===0?0 : 159.79/((1/(triV/8227))+100);
+    const x=pulseOut+tndOut;
+    const y=x-hpPrevIn+0.998*hpPrevOut; hpPrevIn=x; hpPrevOut=y; // DC block
+    lpY+=lpA*(y-lpY);                                            // ~14 kHz lowpass
+    out[i]=lpY*S.master;
+  }
+}
+
+async function start(){
+  if(running) return;
+  ctx=new (window.AudioContext||window.webkitAudioContext)();
+  await ctx.resume();
+  lpA=1-Math.exp(-2*Math.PI*14000/ctx.sampleRate);
+  node=ctx.createScriptProcessor(2048,1,1);
+  node.onaudioprocess=process;
+  node.connect(ctx.destination);
+  running=true; document.getElementById('status').innerHTML='<small>running</small>';
+}
+function stop(){
+  if(!running) return;
+  node.disconnect(); node.onaudioprocess=null; node=null;
+  ctx.close(); ctx=null; running=false;
+  document.getElementById('status').innerHTML='<small>stopped</small>';
+}
+
+function bind(id,ev,fn){ document.getElementById(id).addEventListener(ev,fn); }
+bind('start','click',start); bind('stop','click',stop);
+const master=document.getElementById('master');
+function upMaster(){ S.master=parseFloat(master.value); document.getElementById('masterv').textContent=S.master.toFixed(2); }
+master.addEventListener('input',upMaster); upMaster();
+bind('t_on','change',e=>{S.tri.on=e.target.checked;});
+bind('t_f','input',e=>{S.tri.freq=parseFloat(e.target.value)||S.tri.freq; recompute();});
+bind('p1_on','change',e=>{S.p1.on=e.target.checked;});
+bind('p1_f','input',e=>{S.p1.freq=parseFloat(e.target.value)||S.p1.freq; recompute();});
+bind('p1_duty','change',e=>{S.p1.duty=parseFloat(e.target.value);});
+const p1vEl=document.getElementById('p1_v'); function upP1v(){S.p1.vol=parseInt(p1vEl.value);document.getElementById('p1_vv').textContent=S.p1.vol;} p1vEl.addEventListener('input',upP1v); upP1v();
+bind('p2_on','change',e=>{S.p2.on=e.target.checked;});
+bind('p2_f','input',e=>{S.p2.freq=parseFloat(e.target.value)||S.p2.freq; recompute();});
+bind('p2_duty','change',e=>{S.p2.duty=parseFloat(e.target.value);});
+const p2vEl=document.getElementById('p2_v'); function upP2v(){S.p2.vol=parseInt(p2vEl.value);document.getElementById('p2_vv').textContent=S.p2.vol;} p2vEl.addEventListener('input',upP2v); upP2v();
+const p2dEl=document.getElementById('p2_det'); function upP2d(){S.p2.detuneCents=parseInt(p2dEl.value);document.getElementById('p2_detv').textContent=S.p2.detuneCents+' cents'; recompute();} p2dEl.addEventListener('input',upP2d); upP2d();
+const vdEl=document.getElementById('vib_d'); function upvd(){S.vibDepth=parseInt(vdEl.value);document.getElementById('vib_dv').textContent=S.vibDepth+' cents';} vdEl.addEventListener('input',upvd); upvd();
+const vrEl=document.getElementById('vib_r'); function upvr(){S.vibRate=parseFloat(vrEl.value);document.getElementById('vib_rv').textContent=S.vibRate.toFixed(1)+' Hz';} vrEl.addEventListener('input',upvr); upvr();
+bind('setdrone','click',()=>{
+  const sa=parseFloat(document.getElementById('sa').value)||146.83;
+  S.tri.freq=sa/2; S.p1.freq=sa; S.p2.freq=sa*1.5;
+  document.getElementById('t_f').value=(sa/2).toFixed(2);
+  document.getElementById('p1_f').value=sa.toFixed(2);
+  document.getElementById('p2_f').value=(sa*1.5).toFixed(2);
+  recompute();
+});
+recompute();
+</script>
+</body>
+</html>
